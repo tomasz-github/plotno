@@ -11,25 +11,16 @@ import type {
   ClientRole,
   NetworkCandidate,
   NetworkInfoResponse,
-  NormalizedPoint,
-  Participant,
-  SensorMode,
   ServerMessage,
-  Stroke,
 } from './shared/types.ts';
-import {
-  clamp01,
-  isValidHexColor,
-  sanitizeRoomCode,
-} from './shared/types.ts';
+import { sanitizeRoomCode } from './shared/types.ts';
+import { RoomStore, sanitizeId } from './server/roomStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
-const MAX_STROKES_PER_ROOM = 3000;
-const MAX_POINTS_PER_STROKE = 2000;
 const ROOM_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const EMPTY_ROOM_TTL_MS = 30 * 60 * 1000;
 
@@ -39,43 +30,18 @@ interface ConnectedClient {
   role: ClientRole;
   ws: WebSocket;
   isAlive: boolean;
-  participant: Participant | null;
 }
 
-interface RoomState {
-  id: string;
-  clients: Map<string, ConnectedClient>;
-  strokes: Stroke[];
-  strokeMap: Map<string, Stroke>;
-  lastActiveAt: number;
-}
+const roomStore = new RoomStore();
+const roomSockets = new Map<string, Map<string, ConnectedClient>>();
 
-const rooms = new Map<string, RoomState>();
-
-function getOrCreateRoom(roomId: string): RoomState {
-  let room = rooms.get(roomId);
-  if (!room) {
-    room = {
-      id: roomId,
-      clients: new Map(),
-      strokes: [],
-      strokeMap: new Map(),
-      lastActiveAt: Date.now(),
-    };
-    rooms.set(roomId, room);
+function getOrCreateSocketMap(roomId: string): Map<string, ConnectedClient> {
+  let sockets = roomSockets.get(roomId);
+  if (!sockets) {
+    sockets = new Map();
+    roomSockets.set(roomId, sockets);
   }
-  room.lastActiveAt = Date.now();
-  return room;
-}
-
-function getRoomParticipants(room: RoomState): Participant[] {
-  const list: Participant[] = [];
-  for (const client of room.clients.values()) {
-    if (client.participant) {
-      list.push(client.participant);
-    }
-  }
-  return list;
+  return sockets;
 }
 
 function sendJson(ws: WebSocket, message: ServerMessage): void {
@@ -84,51 +50,16 @@ function sendJson(ws: WebSocket, message: ServerMessage): void {
   }
 }
 
-function broadcast(room: RoomState, message: ServerMessage, excludeClientId?: string): void {
+function broadcast(roomId: string, message: ServerMessage, excludeClientId?: string): void {
+  const sockets = roomSockets.get(roomId);
+  if (!sockets) return;
   const serialized = JSON.stringify(message);
-  for (const client of room.clients.values()) {
+  for (const client of sockets.values()) {
     if (excludeClientId && client.id === excludeClientId) continue;
     if (client.ws.readyState === WebSocket.OPEN) {
       client.ws.send(serialized);
     }
   }
-}
-
-function sanitizeName(raw: unknown): string {
-  if (typeof raw !== 'string') return 'Gość';
-  const trimmed = raw.trim().replace(/\s+/g, ' ').slice(0, 24);
-  return trimmed.length > 0 ? trimmed : 'Gość';
-}
-
-function sanitizeSensorMode(raw: unknown): SensorMode {
-  if (raw === 'tilt' || raw === 'motion' || raw === 'touch') return raw;
-  return 'tilt';
-}
-
-function sanitizeSize(raw: unknown): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return 8;
-  return Math.max(2, Math.min(32, Math.round(num)));
-}
-
-function sanitizeColor(raw: unknown): string {
-  if (typeof raw === 'string' && isValidHexColor(raw)) return raw;
-  return '#1D4ED8';
-}
-
-function sanitizePoint(raw: unknown): NormalizedPoint | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const candidate = raw as { x?: unknown; y?: unknown };
-  const x = Number(candidate.x);
-  const y = Number(candidate.y);
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  return { x: clamp01(x), y: clamp01(y) };
-}
-
-function sanitizeId(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-  return cleaned.length > 0 ? cleaned : null;
 }
 
 function collectLanUrls(port: number): NetworkCandidate[] {
@@ -139,7 +70,6 @@ function collectLanUrls(port: number): NetworkCandidate[] {
     if (!entries) continue;
     for (const entry of entries) {
       if (entry.family !== 'IPv4' || entry.internal) continue;
-      // Prioritize typical home/office Wi-Fi LAN ranges
       const isPrivate =
         entry.address.startsWith('192.168.') ||
         entry.address.startsWith('10.') ||
@@ -156,15 +86,6 @@ function collectLanUrls(port: number): NetworkCandidate[] {
   }
 
   return candidates;
-}
-
-function pruneOldStrokes(room: RoomState): void {
-  while (room.strokes.length > MAX_STROKES_PER_ROOM) {
-    const oldest = room.strokes.shift();
-    if (oldest) {
-      room.strokeMap.delete(oldest.id);
-    }
-  }
 }
 
 async function startServer(): Promise<void> {
@@ -201,13 +122,14 @@ async function startServer(): Promise<void> {
       sanitizeId(reqUrl.searchParams.get('clientId')) ||
       `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
-    const room = getOrCreateRoom(roomId);
+    roomStore.getOrCreateRoom(roomId);
+    const sockets = getOrCreateSocketMap(roomId);
 
     // Replace existing socket cleanly if same clientId reconnects
-    const existing = room.clients.get(clientId);
+    const existing = sockets.get(clientId);
     if (existing && existing.ws !== ws) {
       existing.ws.terminate();
-      room.clients.delete(clientId);
+      sockets.delete(clientId);
     }
 
     const client: ConnectedClient = {
@@ -216,17 +138,15 @@ async function startServer(): Promise<void> {
       role,
       ws,
       isAlive: true,
-      participant: null,
     };
-    room.clients.set(clientId, client);
+    sockets.set(clientId, client);
 
-    // Immediately send authoritative room snapshot
     sendJson(ws, {
       type: 'state:init',
       roomId,
       selfId: clientId,
-      participants: getRoomParticipants(room),
-      strokes: room.strokes,
+      participants: roomStore.getParticipants(roomId),
+      strokes: roomStore.getStrokes(roomId),
     });
 
     ws.on('pong', () => {
@@ -235,7 +155,6 @@ async function startServer(): Promise<void> {
 
     ws.on('message', (data) => {
       client.isAlive = true;
-      room.lastActiveAt = Date.now();
 
       let parsed: ClientMessage;
       try {
@@ -257,58 +176,42 @@ async function startServer(): Promise<void> {
         }
 
         case 'join': {
-          const participant: Participant = {
-            id: clientId,
-            name: sanitizeName(parsed.name),
-            role,
-            color: sanitizeColor(parsed.color),
-            size: sanitizeSize(parsed.size),
-            x: 0.5,
-            y: 0.5,
-            drawing: false,
-            sensorMode: sanitizeSensorMode(parsed.sensorMode),
-            connectedAt: Date.now(),
-          };
-          client.participant = participant;
-          broadcast(room, { type: 'user:joined', participant });
+          const participant = roomStore.joinParticipant(roomId, clientId, role, parsed);
+          broadcast(roomId, { type: 'user:joined', participant });
+          break;
+        }
+
+        case 'leave': {
+          if (roomStore.removeParticipant(roomId, clientId)) {
+            broadcast(roomId, { type: 'user:left', userId: clientId });
+          }
           break;
         }
 
         case 'user:update': {
-          if (!client.participant) break;
-          if (parsed.name !== undefined) {
-            client.participant.name = sanitizeName(parsed.name);
+          const updated = roomStore.updateParticipant(roomId, clientId, parsed);
+          if (updated) {
+            broadcast(roomId, { type: 'user:updated', participant: updated });
           }
-          if (parsed.color !== undefined) {
-            client.participant.color = sanitizeColor(parsed.color);
-          }
-          if (parsed.size !== undefined) {
-            client.participant.size = sanitizeSize(parsed.size);
-          }
-          if (parsed.sensorMode !== undefined) {
-            client.participant.sensorMode = sanitizeSensorMode(parsed.sensorMode);
-          }
-          broadcast(room, { type: 'user:updated', participant: client.participant });
           break;
         }
 
         case 'cursor': {
-          const x = clamp01(Number(parsed.x));
-          const y = clamp01(Number(parsed.y));
-          const drawing = Boolean(parsed.drawing);
-          if (client.participant) {
-            client.participant.x = x;
-            client.participant.y = y;
-            client.participant.drawing = drawing;
-          }
+          const cursor = roomStore.moveCursor(
+            roomId,
+            clientId,
+            parsed.x,
+            parsed.y,
+            parsed.drawing,
+          );
           broadcast(
-            room,
+            roomId,
             {
               type: 'cursor:moved',
               userId: clientId,
-              x,
-              y,
-              drawing,
+              x: cursor.x,
+              y: cursor.y,
+              drawing: cursor.drawing,
             },
             clientId,
           );
@@ -316,73 +219,24 @@ async function startServer(): Promise<void> {
         }
 
         case 'stroke:start': {
-          const strokeId = sanitizeId(parsed.strokeId);
-          if (!strokeId) break;
-          // Idempotency guard: ignore duplicate stroke starts
-          if (room.strokeMap.has(strokeId)) break;
-
-          const startPoint: NormalizedPoint = {
-            x: clamp01(Number(parsed.x)),
-            y: clamp01(Number(parsed.y)),
-          };
-          const color = sanitizeColor(parsed.color || client.participant?.color);
-          const size = sanitizeSize(parsed.size ?? client.participant?.size ?? 8);
-          const userName = client.participant?.name || (role === 'host' ? 'Ekran' : 'Gość');
-
-          const stroke: Stroke = {
-            id: strokeId,
-            userId: clientId,
-            userName,
-            color,
-            size,
-            points: [startPoint],
-            createdAt: Date.now(),
-          };
-
-          room.strokes.push(stroke);
-          room.strokeMap.set(strokeId, stroke);
-          pruneOldStrokes(room);
-
-          if (client.participant) {
-            client.participant.x = startPoint.x;
-            client.participant.y = startPoint.y;
-            client.participant.drawing = true;
-            client.participant.color = color;
-            client.participant.size = size;
+          const stroke = roomStore.startStroke(roomId, clientId, role, parsed);
+          if (stroke) {
+            broadcast(roomId, { type: 'stroke:started', stroke });
           }
-
-          broadcast(room, { type: 'stroke:started', stroke });
           break;
         }
 
         case 'stroke:point': {
-          const strokeId = sanitizeId(parsed.strokeId);
-          if (!strokeId || !Array.isArray(parsed.points)) break;
-          const stroke = room.strokeMap.get(strokeId);
-          if (!stroke || stroke.userId !== clientId) break;
-          if (stroke.points.length >= MAX_POINTS_PER_STROKE) break;
-
-          const accepted: NormalizedPoint[] = [];
-          const remaining = MAX_POINTS_PER_STROKE - stroke.points.length;
-          const batch = parsed.points.slice(0, Math.min(60, remaining));
-          for (const rawPt of batch) {
-            const pt = sanitizePoint(rawPt);
-            if (pt) {
-              stroke.points.push(pt);
-              accepted.push(pt);
-            }
-          }
-
-          if (accepted.length > 0) {
-            const last = accepted[accepted.length - 1];
-            if (client.participant) {
-              client.participant.x = last.x;
-              client.participant.y = last.y;
-              client.participant.drawing = true;
-            }
+          const result = roomStore.appendStrokePoints(
+            roomId,
+            clientId,
+            parsed.strokeId,
+            parsed.points,
+          );
+          if (result) {
             broadcast(
-              room,
-              { type: 'stroke:points', strokeId, points: accepted },
+              roomId,
+              { type: 'stroke:points', strokeId: result.strokeId, points: result.points },
               clientId,
             );
           }
@@ -390,59 +244,41 @@ async function startServer(): Promise<void> {
         }
 
         case 'stroke:end': {
-          const strokeId = sanitizeId(parsed.strokeId);
-          if (!strokeId) break;
-          if (client.participant) {
-            client.participant.drawing = false;
+          const strokeId = roomStore.endStroke(roomId, clientId, parsed.strokeId);
+          if (strokeId) {
+            broadcast(roomId, { type: 'stroke:ended', strokeId }, clientId);
           }
-          broadcast(room, { type: 'stroke:ended', strokeId }, clientId);
           break;
         }
 
         case 'stroke:undo': {
-          const requestedId = sanitizeId(parsed.strokeId);
-          let targetIndex = -1;
-
-          if (requestedId) {
-            const foundIdx = room.strokes.findIndex((s) => s.id === requestedId);
-            if (foundIdx !== -1 && (role === 'host' || room.strokes[foundIdx].userId === clientId)) {
-              targetIndex = foundIdx;
-            }
-          } else {
-            for (let i = room.strokes.length - 1; i >= 0; i--) {
-              if (role === 'host' || room.strokes[i].userId === clientId) {
-                targetIndex = i;
-                break;
-              }
-            }
-          }
-
-          if (targetIndex !== -1) {
-            const [removed] = room.strokes.splice(targetIndex, 1);
-            room.strokeMap.delete(removed.id);
-            broadcast(room, { type: 'stroke:removed', strokeId: removed.id });
+          const removed = roomStore.undoStroke(roomId, clientId, role, parsed.strokeId);
+          if (removed) {
+            broadcast(roomId, { type: 'stroke:removed', strokeId: removed.id });
           }
           break;
         }
 
         case 'canvas:clear': {
-          room.strokes = [];
-          room.strokeMap.clear();
-          broadcast(room, { type: 'canvas:cleared' });
+          if (roomStore.clearRoom(roomId)) {
+            broadcast(roomId, { type: 'canvas:cleared' });
+          }
           break;
         }
       }
     });
 
     ws.on('close', () => {
-      const current = room.clients.get(clientId);
+      const current = sockets.get(clientId);
       if (current && current.ws === ws) {
-        room.clients.delete(clientId);
-        if (current.participant) {
-          broadcast(room, { type: 'user:left', userId: clientId });
+        sockets.delete(clientId);
+        if (roomStore.removeParticipant(roomId, clientId)) {
+          broadcast(roomId, { type: 'user:left', userId: clientId });
+        }
+        if (sockets.size === 0) {
+          roomSockets.delete(roomId);
         }
       }
-      room.lastActiveAt = Date.now();
     });
 
     ws.on('error', () => {
@@ -450,10 +286,9 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Periodic heartbeat to purge disconnected mobile devices cleanly
   const heartbeatInterval = setInterval(() => {
-    for (const room of rooms.values()) {
-      for (const client of room.clients.values()) {
+    for (const sockets of roomSockets.values()) {
+      for (const client of sockets.values()) {
         if (!client.isAlive) {
           client.ws.terminate();
           continue;
@@ -466,14 +301,9 @@ async function startServer(): Promise<void> {
     }
   }, 25_000);
 
-  // Clean up empty stale rooms
   const cleanupInterval = setInterval(() => {
-    const now = Date.now();
-    for (const [roomId, room] of rooms.entries()) {
-      if (room.clients.size === 0 && now - room.lastActiveAt > EMPTY_ROOM_TTL_MS) {
-        rooms.delete(roomId);
-      }
-    }
+    const activeRoomIds = new Set(roomSockets.keys());
+    roomStore.pruneEmptyRooms(EMPTY_ROOM_TTL_MS, activeRoomIds);
   }, ROOM_CLEANUP_INTERVAL_MS);
 
   server.on('close', () => {

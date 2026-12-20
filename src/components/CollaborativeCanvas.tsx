@@ -11,7 +11,7 @@ import { clamp01 } from '../../shared/types';
 
 export interface CollaborativeCanvasHandle {
   exportPng: (roomCode: string) => void;
-  redraw: () => void;
+  redraw: (fullRebuild?: boolean) => void;
 }
 
 interface CollaborativeCanvasProps {
@@ -104,6 +104,9 @@ export const CollaborativeCanvas = forwardRef<CollaborativeCanvasHandle, Collabo
     const containerRef = useRef<HTMLDivElement | null>(null);
     const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const cursorCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const committedCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const committedCountRef = useRef<number>(0);
+    const lastCommittedStrokeIdRef = useRef<string | null>(null);
     const sizeRef = useRef<{ width: number; height: number; dpr: number }>({
       width: 1,
       height: 1,
@@ -111,6 +114,7 @@ export const CollaborativeCanvas = forwardRef<CollaborativeCanvasHandle, Collabo
     });
     const smoothCursorsRef = useRef<Map<string, SmoothCursor>>(new Map());
     const inkDirtyRef = useRef<boolean>(true);
+    const fullRebuildRef = useRef<boolean>(true);
     const activePointerStrokeRef = useRef<string | null>(null);
     const pendingPointsRef = useRef<NormalizedPoint[]>([]);
     const flushTimerRef = useRef<number | null>(null);
@@ -122,11 +126,65 @@ export const CollaborativeCanvas = forwardRef<CollaborativeCanvasHandle, Collabo
       if (!ctx) return;
       const { width, height, dpr } = sizeRef.current;
 
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, width, height);
+      if (!committedCanvasRef.current) {
+        committedCanvasRef.current = document.createElement('canvas');
+      }
+      const cache = committedCanvasRef.current;
+      if (cache.width !== canvas.width || cache.height !== canvas.height) {
+        cache.width = canvas.width;
+        cache.height = canvas.height;
+        fullRebuildRef.current = true;
+      }
+      const cacheCtx = cache.getContext('2d');
+      if (!cacheCtx) return;
 
       const strokes = strokesRef.current;
-      for (let i = 0; i < strokes.length; i++) {
+      // Rebuild cache whenever strokes were cleared, undone, pruned, or resized
+      const expectedLastId =
+        committedCountRef.current > 0 && committedCountRef.current <= strokes.length
+          ? strokes[committedCountRef.current - 1]?.id ?? null
+          : null;
+      const LIVE_TAIL_COUNT = 24;
+      if (
+        fullRebuildRef.current ||
+        strokes.length < committedCountRef.current ||
+        expectedLastId !== lastCommittedStrokeIdRef.current
+      ) {
+        cacheCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        cacheCtx.clearRect(0, 0, width, height);
+        const keepLive = Math.min(strokes.length, LIVE_TAIL_COUNT);
+        const commitEnd = Math.max(0, strokes.length - keepLive);
+        for (let i = 0; i < commitEnd; i++) {
+          drawSmoothStroke(cacheCtx, strokes[i], width, height);
+        }
+        committedCountRef.current = commitEnd;
+        lastCommittedStrokeIdRef.current =
+          commitEnd > 0 ? strokes[commitEnd - 1].id : null;
+        fullRebuildRef.current = false;
+      } else {
+        // Incrementally bake older completed strokes into the cache
+        const targetCommitEnd = Math.max(
+          committedCountRef.current,
+          strokes.length - LIVE_TAIL_COUNT,
+        );
+        if (targetCommitEnd > committedCountRef.current) {
+          cacheCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          for (let i = committedCountRef.current; i < targetCommitEnd; i++) {
+            drawSmoothStroke(cacheCtx, strokes[i], width, height);
+          }
+          committedCountRef.current = targetCommitEnd;
+          lastCommittedStrokeIdRef.current =
+            targetCommitEnd > 0 ? strokes[targetCommitEnd - 1].id : null;
+        }
+      }
+
+      // Composite cached layer + redraw only the newest few active strokes
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(cache, 0, 0);
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      for (let i = committedCountRef.current; i < strokes.length; i++) {
         drawSmoothStroke(ctx, strokes[i], width, height);
       }
       inkDirtyRef.current = false;
@@ -150,6 +208,7 @@ export const CollaborativeCanvas = forwardRef<CollaborativeCanvasHandle, Collabo
         c.height = Math.floor(height * dpr);
       }
 
+      fullRebuildRef.current = true;
       inkDirtyRef.current = true;
       drawInkLayer();
     }, [drawInkLayer]);
@@ -157,7 +216,10 @@ export const CollaborativeCanvas = forwardRef<CollaborativeCanvasHandle, Collabo
     useImperativeHandle(
       ref,
       () => ({
-        redraw: () => {
+        redraw: (fullRebuild = false) => {
+          if (fullRebuild) {
+            fullRebuildRef.current = true;
+          }
           inkDirtyRef.current = true;
         },
         exportPng: (roomCode: string) => {

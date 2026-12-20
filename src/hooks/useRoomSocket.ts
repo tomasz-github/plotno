@@ -293,6 +293,11 @@ export function useRoomSocket(options: UseRoomSocketOptions) {
     [sendRaw],
   );
 
+  const leave = useCallback(() => {
+    pendingJoinRef.current = null;
+    sendRaw({ type: 'leave' });
+  }, [sendRaw]);
+
   const updateUser = useCallback(
     (patch: { name?: string; color?: string; size?: number; sensorMode?: SensorMode }) => {
       if (pendingJoinRef.current) {
@@ -377,6 +382,7 @@ export function useRoomSocket(options: UseRoomSocketOptions) {
     strokesRef,
     strokesCount,
     join,
+    leave,
     updateUser,
     sendCursor,
     startStroke,

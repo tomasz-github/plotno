@@ -13,6 +13,7 @@ import {
 import type { NetworkCandidate, NetworkInfoResponse, SensorMode } from '../../shared/types';
 import { BRUSH_SIZES, PIGMENT_PALETTE } from '../../shared/types';
 import { useRoomSocket } from '../hooks/useRoomSocket';
+import { formatPeopleCount, isLocalhostOrigin } from '../lib/formatters';
 import { CollaborativeCanvas } from './CollaborativeCanvas';
 import type { CollaborativeCanvasHandle } from './CollaborativeCanvas';
 import { QrCodeDisplay } from './QrCodeDisplay';
@@ -41,6 +42,7 @@ export function DesktopHostView({
   const [hostSize, setHostSize] = useState<number>(BRUSH_SIZES[1].value);
   const [copied, setCopied] = useState<boolean>(false);
   const [confirmClear, setConfirmClear] = useState<boolean>(false);
+  const confirmTimerRef = useRef<number | null>(null);
   const [networkInfo, setNetworkInfo] = useState<NetworkInfoResponse | null>(null);
   const [selectedBaseUrl, setSelectedBaseUrl] = useState<string>('');
 
@@ -59,11 +61,11 @@ export function DesktopHostView({
   } = useRoomSocket({
     roomId,
     role: 'host',
-    onStateInit: () => canvasRef.current?.redraw(),
-    onStrokeAdded: () => canvasRef.current?.redraw(),
-    onStrokePoints: () => canvasRef.current?.redraw(),
-    onStrokeRemoved: () => canvasRef.current?.redraw(),
-    onCanvasCleared: () => canvasRef.current?.redraw(),
+    onStateInit: () => canvasRef.current?.redraw(true),
+    onStrokeAdded: () => canvasRef.current?.redraw(false),
+    onStrokePoints: () => canvasRef.current?.redraw(false),
+    onStrokeRemoved: () => canvasRef.current?.redraw(true),
+    onCanvasCleared: () => canvasRef.current?.redraw(true),
   });
 
   useEffect(() => {
@@ -86,7 +88,7 @@ export function DesktopHostView({
     const list: NetworkCandidate[] = [];
     const seen = new Set<string>();
     const currentOrigin = window.location.origin.replace(/\/+$/, '');
-    const isLocalhost = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(currentOrigin);
+    const isLocalhost = isLocalhostOrigin(currentOrigin);
 
     const pushUnique = (candidate: NetworkCandidate) => {
       const normalized = candidate.url.replace(/\/+$/, '');
@@ -155,12 +157,30 @@ export function DesktopHostView({
     }
   }, [joinUrl]);
 
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleClearClick = () => {
     if (strokesCount === 0) return;
     if (!confirmClear) {
       setConfirmClear(true);
-      window.setTimeout(() => setConfirmClear(false), 3000);
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+      }
+      confirmTimerRef.current = window.setTimeout(() => {
+        setConfirmClear(false);
+        confirmTimerRef.current = null;
+      }, 3000);
       return;
+    }
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
     }
     clearCanvas();
     setConfirmClear(false);
@@ -177,12 +197,7 @@ export function DesktopHostView({
         ? 'Łączenie ponownie…'
         : 'Łączenie…';
 
-  const peopleCountLabel =
-    mobileParticipants.length === 1
-      ? '1 uczestnik'
-      : mobileParticipants.length >= 2 && mobileParticipants.length <= 4
-        ? `${mobileParticipants.length} uczestników`
-        : `${mobileParticipants.length} uczestników`;
+  const peopleCountLabel = formatPeopleCount(mobileParticipants.length);
 
   return (
     <div className="h-[100dvh] w-full flex flex-col bg-[#F5F4F0] text-[#18181B] overflow-hidden">

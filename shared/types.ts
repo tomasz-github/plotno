@@ -142,6 +142,9 @@ export type ClientMessage =
       type: 'canvas:clear';
     }
   | {
+      type: 'leave';
+    }
+  | {
       type: 'ping';
     };
 
