@@ -92,6 +92,15 @@ async function startServer(): Promise<void> {
   const app = express();
   const server = http.createServer(app);
 
+  // Explicitly allow motion sensors for mobile browsers (Chrome/Samsung Internet)
+  app.use((_req, res, next) => {
+    res.setHeader(
+      'Permissions-Policy',
+      'accelerometer=(self), gyroscope=(self), magnetometer=(self)',
+    );
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });

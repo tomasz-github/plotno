@@ -34,6 +34,30 @@ interface MotionPermissionEvent {
   requestPermission?: () => Promise<'granted' | 'denied'>;
 }
 
+interface GenericSensorLike {
+  x?: number | null;
+  y?: number | null;
+  z?: number | null;
+  quaternion?: number[] | null;
+  start: () => void;
+  stop: () => void;
+  addEventListener: (type: string, listener: () => void) => void;
+  removeEventListener: (type: string, listener: () => void) => void;
+}
+
+type GenericSensorCtor = new (options?: { frequency?: number; referenceFrame?: 'device' | 'screen' }) => GenericSensorLike;
+
+function quaternionToBetaGamma(q: number[]): TiltReading {
+  const [x, y, z, w] = q;
+  // Convert unit quaternion to pitch (beta) and roll (gamma) in degrees
+  const sinp = 2 * (w * x - y * z);
+  const beta = Math.abs(sinp) >= 1 ? Math.sign(sinp) * 90 : (Math.asin(sinp) * 180) / Math.PI;
+  const sinrCosp = 2 * (w * y + z * x);
+  const cosrCosp = 1 - 2 * (x * x + y * y);
+  const gamma = (Math.atan2(sinrCosp, cosrCosp) * 180) / Math.PI;
+  return { beta, gamma };
+}
+
 const NAME_STORAGE_KEY = 'ruchome_plotno_user_name';
 const COLOR_STORAGE_KEY = 'ruchome_plotno_user_color';
 
@@ -66,7 +90,13 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
   const [joined, setJoined] = useState<boolean>(false);
   const [sensorMode, setSensorMode] = useState<SensorMode>('tilt');
   const [permissionState, setPermissionState] = useState<PermissionState>('unknown');
-  const [sensorDataSeen, setSensorDataSeen] = useState<boolean>(false);
+  const [orientationDataSeen, setOrientationDataSeen] = useState<boolean>(false);
+  const [motionDataSeen, setMotionDataSeen] = useState<boolean>(false);
+  const [sensorTimedOut, setSensorTimedOut] = useState<boolean>(false);
+  const [sensorRetryNonce, setSensorRetryNonce] = useState<number>(0);
+  const [browserPermBlocked, setBrowserPermBlocked] = useState<boolean>(false);
+  const [sensorError, setSensorError] = useState<string>('');
+  const [isCheckingSensors, setIsCheckingSensors] = useState<boolean>(false);
   const [sensitivity, setSensitivity] = useState<number>(1.35);
   const [lockMode, setLockMode] = useState<boolean>(false);
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
@@ -89,7 +119,8 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
   const lastOrientationTsRef = useRef<number | null>(null);
   const motionStateRef = useRef<MotionState>(createMotionState());
   const lastMotionTsRef = useRef<number | null>(null);
-  const sensorSeenRef = useRef<boolean>(false);
+  const orientationSeenRef = useRef<boolean>(false);
+  const motionSeenRef = useRef<boolean>(false);
   const miniTrailRef = useRef<NormalizedPoint[]>([]);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
@@ -270,19 +301,46 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
     triggerHaptic(10);
   }, [endStroke, sendCursor, sendStrokePoints]);
 
-  // Listen to DeviceOrientationEvent (Tilt mode) with angle wrap & frame-rate-independent smoothing
+  // Query Chromium Permissions API (Chrome / Samsung Internet) to detect explicitly blocked sensors
+  useEffect(() => {
+    if (!joined || typeof navigator === 'undefined' || !('permissions' in navigator)) return;
+    let cancelled = false;
+
+    const checkPerms = async () => {
+      try {
+        const permApi = navigator.permissions as Permissions;
+        const accel = await permApi.query({ name: 'accelerometer' as PermissionName });
+        if (!cancelled) {
+          setBrowserPermBlocked(accel.state === 'denied');
+          accel.onchange = () => {
+            if (!cancelled) setBrowserPermBlocked(accel.state === 'denied');
+          };
+        }
+      } catch {
+        // Older browsers / Safari throw on 'accelerometer' permission name
+      }
+    };
+    checkPerms();
+    return () => {
+      cancelled = true;
+    };
+  }, [joined, sensorRetryNonce]);
+
+  // Listen to DeviceOrientationEvent + deviceorientationabsolute + Generic Sensor API (Samsung/Android fallback)
   useEffect(() => {
     if (!joined) return;
+    let receivedLegacyOrientation = false;
+    let genericSensor: GenericSensorLike | null = null;
+    let fallbackTimer: number | null = null;
 
-    const handleOrientation = (e: DeviceOrientationEvent) => {
-      if (e.beta === null || e.gamma === null) return;
-
-      if (!sensorSeenRef.current) {
-        sensorSeenRef.current = true;
-        setSensorDataSeen(true);
+    const applyOrientation = (beta: number, gamma: number) => {
+      if (!orientationSeenRef.current) {
+        orientationSeenRef.current = true;
+        setOrientationDataSeen(true);
+        if (sensorModeRef.current === 'tilt') setSensorTimedOut(false);
       }
 
-      const current: TiltReading = { beta: e.beta, gamma: e.gamma };
+      const current: TiltReading = { beta, gamma };
       latestTiltRef.current = current;
 
       if (!neutralTiltRef.current) {
@@ -307,25 +365,80 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
       }
     };
 
-    window.addEventListener('deviceorientation', handleOrientation, true);
-    return () => window.removeEventListener('deviceorientation', handleOrientation, true);
-  }, [joined, updateTrailPreview]);
+    const handleOrientation = (e: DeviceOrientationEvent) => {
+      if (e.beta === null || e.gamma === null) return;
+      receivedLegacyOrientation = true;
+      applyOrientation(e.beta, e.gamma);
+    };
 
-  // Listen to DeviceMotionEvent (Accelerometer mode) with gravity seeding & FPS-independent damping
+    const handleAbsoluteOrientation = (e: DeviceOrientationEvent) => {
+      if (receivedLegacyOrientation) return;
+      if (e.beta === null || e.gamma === null) return;
+      applyOrientation(e.beta, e.gamma);
+    };
+
+    window.addEventListener('deviceorientation', handleOrientation, true);
+    window.addEventListener(
+      'deviceorientationabsolute',
+      handleAbsoluteOrientation as EventListener,
+      true,
+    );
+
+    // Fallback to Chromium Generic Sensor API (RelativeOrientationSensor) if legacy events stay silent
+    fallbackTimer = window.setTimeout(() => {
+      if (receivedLegacyOrientation || !window.isSecureContext) return;
+      const Ctor = (window as unknown as { RelativeOrientationSensor?: GenericSensorCtor })
+        .RelativeOrientationSensor;
+      if (!Ctor) return;
+      try {
+        const sensor = new Ctor({ frequency: 60, referenceFrame: 'device' });
+        sensor.addEventListener('reading', () => {
+          if (sensor.quaternion && sensor.quaternion.length === 4) {
+            const { beta, gamma } = quaternionToBetaGamma(sensor.quaternion);
+            applyOrientation(beta, gamma);
+          }
+        });
+        sensor.addEventListener('error', (evt?: Event) => {
+          const errObj = (evt as unknown as { error?: { name?: string } })?.error;
+          if (errObj?.name) setSensorError(errObj.name);
+        });
+        sensor.start();
+        genericSensor = sensor;
+      } catch (err) {
+        if (err instanceof Error && err.name) {
+          setSensorError(err.name);
+        }
+      }
+    }, 800);
+
+    return () => {
+      window.removeEventListener('deviceorientation', handleOrientation, true);
+      window.removeEventListener(
+        'deviceorientationabsolute',
+        handleAbsoluteOrientation as EventListener,
+        true,
+      );
+      if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
+      try {
+        genericSensor?.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    };
+  }, [joined, sensorRetryNonce, updateTrailPreview]);
+
+  // Listen to DeviceMotionEvent + Generic Sensor API (LinearAccelerationSensor / Accelerometer) fallback
   useEffect(() => {
     if (!joined) return;
+    let receivedLegacyMotion = false;
+    let genericSensor: GenericSensorLike | null = null;
+    let fallbackTimer: number | null = null;
 
-    const handleMotion = (e: DeviceMotionEvent) => {
-      const linear = e.acceleration;
-      const withGravity = e.accelerationIncludingGravity;
-      const hasLinear = Boolean(linear && linear.x !== null && linear.y !== null);
-      const raw = hasLinear ? linear : withGravity;
-
-      if (!raw || raw.x === null || raw.y === null) return;
-
-      if (!sensorSeenRef.current) {
-        sensorSeenRef.current = true;
-        setSensorDataSeen(true);
+    const applyMotion = (ax: number, ay: number, includesGravity: boolean) => {
+      if (!motionSeenRef.current) {
+        motionSeenRef.current = true;
+        setMotionDataSeen(true);
+        if (sensorModeRef.current === 'motion') setSensorTimedOut(false);
       }
 
       if (sensorModeRef.current !== 'motion') return;
@@ -337,9 +450,9 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
       const next = stepAccelerometerMotion(
         cursorRef.current,
         motionStateRef.current,
-        raw.x,
-        raw.y,
-        !hasLinear,
+        ax,
+        ay,
+        includesGravity,
         sensitivityRef.current,
         dt,
       );
@@ -351,9 +464,58 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
       }
     };
 
+    const handleMotion = (e: DeviceMotionEvent) => {
+      const linear = e.acceleration;
+      const withGravity = e.accelerationIncludingGravity;
+      const hasLinear = Boolean(linear && linear.x !== null && linear.y !== null);
+      const raw = hasLinear ? linear : withGravity;
+
+      if (!raw || raw.x === null || raw.y === null) return;
+      receivedLegacyMotion = true;
+      applyMotion(raw.x, raw.y, !hasLinear);
+    };
+
     window.addEventListener('devicemotion', handleMotion, true);
-    return () => window.removeEventListener('devicemotion', handleMotion, true);
-  }, [joined, updateTrailPreview]);
+
+    fallbackTimer = window.setTimeout(() => {
+      if (receivedLegacyMotion || !window.isSecureContext) return;
+      const win = window as unknown as {
+        LinearAccelerationSensor?: GenericSensorCtor;
+        Accelerometer?: GenericSensorCtor;
+      };
+      const Ctor = win.LinearAccelerationSensor || win.Accelerometer;
+      if (!Ctor) return;
+      const includesGravity = !win.LinearAccelerationSensor;
+      try {
+        const sensor = new Ctor({ frequency: 60 });
+        sensor.addEventListener('reading', () => {
+          if (typeof sensor.x === 'number' && typeof sensor.y === 'number') {
+            applyMotion(sensor.x, sensor.y, includesGravity);
+          }
+        });
+        sensor.addEventListener('error', (evt?: Event) => {
+          const errObj = (evt as unknown as { error?: { name?: string } })?.error;
+          if (errObj?.name) setSensorError(errObj.name);
+        });
+        sensor.start();
+        genericSensor = sensor;
+      } catch (err) {
+        if (err instanceof Error && err.name) {
+          setSensorError(err.name);
+        }
+      }
+    }, 800);
+
+    return () => {
+      window.removeEventListener('devicemotion', handleMotion, true);
+      if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
+      try {
+        genericSensor?.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    };
+  }, [joined, sensorRetryNonce, updateTrailPreview]);
 
   // Throttled ~35Hz WebSocket transmission loop + UI crosshair sync
   useEffect(() => {
@@ -398,17 +560,27 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
     };
   }, [endStroke]);
 
-  // Gracefully switch to touch mode if sensors are unavailable over insecure HTTP
+  // Detect silent/blocked sensors per active tab on Android/Samsung
   useEffect(() => {
     if (!joined || sensorMode === 'touch') return;
+    const activeSeen =
+      sensorMode === 'tilt' ? orientationSeenRef.current : motionSeenRef.current;
+    if (activeSeen) {
+      setSensorTimedOut(false);
+      return;
+    }
+    setSensorTimedOut(false);
     const timeout = window.setTimeout(() => {
-      if (!sensorSeenRef.current && !window.isSecureContext) {
-        setSensorMode('touch');
-        updateUser({ sensorMode: 'touch' });
+      const stillMissing =
+        sensorModeRef.current === 'tilt'
+          ? !orientationSeenRef.current
+          : !motionSeenRef.current;
+      if (stillMissing) {
+        setSensorTimedOut(true);
       }
     }, 1800);
     return () => window.clearTimeout(timeout);
-  }, [joined, sensorMode, updateUser]);
+  }, [joined, sensorMode, sensorRetryNonce]);
 
   const handleJoinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -626,10 +798,41 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
     );
   }
 
+  const activeSensorDataSeen =
+    sensorMode === 'tilt' ? orientationDataSeen : motionDataSeen;
+
   const showSensorWarning =
     sensorMode !== 'touch' &&
-    !sensorDataSeen &&
-    (permissionState === 'denied' || !window.isSecureContext);
+    !activeSensorDataSeen &&
+    (permissionState === 'denied' ||
+      browserPermBlocked ||
+      !window.isSecureContext ||
+      sensorTimedOut);
+
+  const isInIframe = (() => {
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  })();
+
+  const handleRetrySensors = async () => {
+    setIsCheckingSensors(true);
+    setSensorError('');
+    orientationSeenRef.current = false;
+    motionSeenRef.current = false;
+    setOrientationDataSeen(false);
+    setMotionDataSeen(false);
+    setSensorTimedOut(false);
+    neutralTiltRef.current = null;
+    motionStateRef.current = createMotionState();
+    await requestMotionPermissions();
+    setSensorRetryNonce((n) => n + 1);
+    window.setTimeout(() => {
+      setIsCheckingSensors(false);
+    }, 1200);
+  };
 
   return (
     <div className="h-[100dvh] w-full bg-[#F5F4F0] text-[#18181B] flex flex-col overflow-hidden">
@@ -748,21 +951,48 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
           </div>
 
           {showSensorWarning && (
-            <div className="mt-2 rounded-xl bg-amber-50 border border-amber-200/80 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-900">
-              <span>
+            <div className="mt-2 rounded-xl bg-amber-50 border border-amber-200/80 px-3 py-2.5 flex flex-col gap-2 text-xs text-amber-950">
+              <p className="font-semibold">
                 {!window.isSecureContext
-                  ? 'Czujniki ruchu wymagają HTTPS. Możesz rysować palcem w trybie Dotyk.'
-                  : 'Brak dostępu do czujników ruchu.'}
-              </span>
-              {window.isSecureContext && (
+                  ? 'Przeglądarka blokuje czujniki przez zwykłe HTTP.'
+                  : isInIframe
+                    ? 'Strona jest otwarta w ramce (podglądzie) — czujniki są zablokowane.'
+                    : browserPermBlocked || permissionState === 'denied' || sensorError === 'NotAllowedError'
+                      ? 'Czujniki ruchu są zablokowane w ustawieniach przeglądarki.'
+                      : 'Brak odczytów z żyroskopu i akcelerometru.'}
+              </p>
+              <p className="leading-relaxed text-amber-900">
+                {!window.isSecureContext
+                  ? 'Na Androidzie i Samsung A54 otwórz stronę przez HTTPS albo w Chrome włącz flagę: chrome://flags/#unsafely-treat-insecure-origin-as-secure.'
+                  : isInIframe
+                    ? 'Otwórz adres /join bezpośrednio w nowej karcie Chrome (nie w oknie podglądu aplikacji ani w skanerze QR).'
+                    : 'Android nie pokazuje wyskakującego okienka po kliknięciu przycisku — musisz włączyć uprawnienie ręcznie: Chrome → ikona ustawień przy pasku adresu → Uprawnienia → Czujniki ruchu → Zezwól (Samsung Internet: Ustawienia → Witryny i pobieranie → Uprawnienia → Czujniki ruchu).'}
+              </p>
+              <p className="text-[11px] font-mono text-amber-800/90 tabular-nums">
+                {window.isSecureContext ? 'HTTPS' : 'HTTP'}
+                {' · '}
+                {`przechył: ${orientationDataSeen ? 'OK' : 'brak'}`}
+                {' · '}
+                {`ruch: ${motionDataSeen ? 'OK' : 'brak'}`}
+                {sensorError ? ` · błąd: ${sensorError}` : ''}
+              </p>
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={requestMotionPermissions}
-                  className="font-semibold underline underline-offset-2 whitespace-nowrap shrink-0 touch-manipulation"
+                  onClick={handleRetrySensors}
+                  disabled={isCheckingSensors}
+                  className="px-3 py-1.5 rounded-lg bg-amber-900 text-white font-semibold whitespace-nowrap touch-manipulation disabled:opacity-60"
                 >
-                  Włącz
+                  {isCheckingSensors ? 'Sprawdzam…' : 'Sprawdź ponownie'}
                 </button>
-              )}
+                <button
+                  type="button"
+                  onClick={() => handleModeChange('touch')}
+                  className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-amber-950 font-semibold whitespace-nowrap touch-manipulation"
+                >
+                  Użyj dotyku
+                </button>
+              </div>
             </div>
           )}
         </div>
