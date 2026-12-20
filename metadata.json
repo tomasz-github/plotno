@@ -1,0 +1,6 @@
+{
+  "name": "Ruchome Płótno",
+  "description": "Wspólne rysowanie na żywo na ekranie komputera za pomocą ruchu telefonów z akcelerometrem połączonych przez kod QR i WebSockets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
