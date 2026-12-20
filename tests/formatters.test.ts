@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildNormalizedSvgPath,
+  fitAspectBox,
   formatPeopleCount,
   formatStrokeCount,
   isLocalhostOrigin,
@@ -46,5 +47,17 @@ describe('formatters', () => {
       ]),
       'M 10.00 20.00 L 50.00 75.00',
     );
+  });
+
+  it('fitAspectBox preserves exact desktop aspect ratio inside mobile wrapper', () => {
+    const desktopRatio = 1050 / 680; // ~1.544 landscape
+    const pad = fitAspectBox(358, 340, desktopRatio);
+    assert.equal(pad.width, 358);
+    assert.ok(Math.abs(pad.width / pad.height - desktopRatio) < 0.02);
+
+    // Wide short wrapper is height-constrained
+    const wide = fitAspectBox(600, 200, desktopRatio);
+    assert.equal(wide.height, 200);
+    assert.ok(Math.abs(wide.width / wide.height - desktopRatio) < 0.02);
   });
 });

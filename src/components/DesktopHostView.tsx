@@ -58,6 +58,7 @@ export function DesktopHostView({
     endStroke,
     undoStroke,
     clearCanvas,
+    sendCanvasAspectRatio,
   } = useRoomSocket({
     roomId,
     role: 'host',
@@ -265,6 +266,7 @@ export function DesktopHostView({
               onLocalStrokeStart={startStroke}
               onLocalStrokePoints={sendStrokePoints}
               onLocalStrokeEnd={endStroke}
+              onAspectRatioChange={sendCanvasAspectRatio}
             />
 
             {/* Quiet welcome hint only when canvas is completely blank and no phones have joined */}

@@ -25,6 +25,7 @@ interface CollaborativeCanvasProps {
   onLocalStrokeStart: (strokeId: string, x: number, y: number, color: string, size: number) => void;
   onLocalStrokePoints: (strokeId: string, points: NormalizedPoint[]) => void;
   onLocalStrokeEnd: (strokeId: string) => void;
+  onAspectRatioChange?: (aspectRatio: number) => void;
 }
 
 interface SmoothCursor {
@@ -98,6 +99,7 @@ export const CollaborativeCanvas = forwardRef<CollaborativeCanvasHandle, Collabo
       onLocalStrokeStart,
       onLocalStrokePoints,
       onLocalStrokeEnd,
+      onAspectRatioChange,
     },
     ref,
   ) {
@@ -211,7 +213,10 @@ export const CollaborativeCanvas = forwardRef<CollaborativeCanvasHandle, Collabo
       fullRebuildRef.current = true;
       inkDirtyRef.current = true;
       drawInkLayer();
-    }, [drawInkLayer]);
+      if (height > 0) {
+        onAspectRatioChange?.(width / height);
+      }
+    }, [drawInkLayer, onAspectRatioChange]);
 
     useImperativeHandle(
       ref,

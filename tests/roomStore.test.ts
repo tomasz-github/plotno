@@ -158,4 +158,14 @@ describe('RoomStore authoritative state', () => {
     assert.equal(store.getRoom('R1'), undefined);
     assert.ok(store.getRoom('ACTIVE'));
   });
+
+  it('sanitizes and stores host canvas aspectRatio', () => {
+    const store = new RoomStore();
+    assert.equal(store.getAspectRatio('AR1'), 1.5);
+    assert.equal(store.setAspectRatio('AR1', 16 / 9), 1.778);
+    assert.equal(store.getAspectRatio('AR1'), 1.778);
+    assert.equal(store.setAspectRatio('AR1', 99), 3.5);
+    assert.equal(store.setAspectRatio('AR1', 0.05), 0.4);
+    assert.equal(store.setAspectRatio('AR1', Number.NaN), 1.5);
+  });
 });

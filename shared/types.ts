@@ -142,6 +142,10 @@ export type ClientMessage =
       type: 'canvas:clear';
     }
   | {
+      type: 'canvas:resize';
+      aspectRatio: number;
+    }
+  | {
       type: 'leave';
     }
   | {
@@ -154,6 +158,7 @@ export type ServerMessage =
       type: 'state:init';
       roomId: string;
       selfId: string;
+      aspectRatio: number;
       participants: Participant[];
       strokes: Stroke[];
     }
@@ -195,6 +200,10 @@ export type ServerMessage =
     }
   | {
       type: 'canvas:cleared';
+    }
+  | {
+      type: 'canvas:resized';
+      aspectRatio: number;
     }
   | {
       type: 'pong';

@@ -50,8 +50,17 @@ export function sanitizeId(raw: unknown): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
+export const DEFAULT_ASPECT_RATIO = 1.5;
+
+export function sanitizeAspectRatio(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_ASPECT_RATIO;
+  return Math.max(0.4, Math.min(3.5, Math.round(num * 1000) / 1000));
+}
+
 export interface RoomData {
   id: string;
+  aspectRatio: number;
   participants: Map<string, Participant>;
   strokes: Stroke[];
   strokeMap: Map<string, Stroke>;
@@ -81,6 +90,7 @@ export class RoomStore {
     if (!room) {
       room = {
         id: roomId,
+        aspectRatio: DEFAULT_ASPECT_RATIO,
         participants: new Map(),
         strokes: [],
         strokeMap: new Map(),
@@ -90,6 +100,18 @@ export class RoomStore {
     }
     room.lastActiveAt = now;
     return room;
+  }
+
+  getAspectRatio(roomId: string): number {
+    const room = this.rooms.get(roomId);
+    return room ? room.aspectRatio : DEFAULT_ASPECT_RATIO;
+  }
+
+  setAspectRatio(roomId: string, rawRatio: unknown, now = Date.now()): number {
+    const room = this.getOrCreateRoom(roomId, now);
+    room.aspectRatio = sanitizeAspectRatio(rawRatio);
+    room.lastActiveAt = now;
+    return room.aspectRatio;
   }
 
   getRoom(roomId: string): RoomData | undefined {

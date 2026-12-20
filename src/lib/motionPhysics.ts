@@ -12,6 +12,9 @@ export interface MotionState {
   gravitySeeded: boolean;
   gx: number;
   gy: number;
+  biasSeeded: boolean;
+  bx: number;
+  by: number;
 }
 
 export function createMotionState(): MotionState {
@@ -21,6 +24,9 @@ export function createMotionState(): MotionState {
     gravitySeeded: false,
     gx: 0,
     gy: 0,
+    biasSeeded: false,
+    bx: 0,
+    by: 0,
   };
 }
 
@@ -76,8 +82,11 @@ export function smoothStepCursor(
 }
 
 /**
- * Integrates accelerometer motion with gravity seeding (prevents frame-1 spike),
- * dead-zone noise suppression, and frame-rate-independent velocity damping.
+ * Integrates accelerometer motion with:
+ * - gravity/bias seeding (prevents initial jump & resting DC drift to corner 0,0)
+ * - dead-zone noise suppression
+ * - braking guard (stopping your hand does NOT pull the cursor back toward start/0,0)
+ * - crisp stop-in-place damping with velocity snap-to-zero when idle
  */
 export function stepAccelerometerMotion(
   prevCursor: NormalizedPoint,
@@ -102,33 +111,80 @@ export function stepAccelerometerMotion(
       state.gravitySeeded = true;
       return { ...prevCursor };
     }
-    const k = Math.pow(0.85, dt / (1 / 60));
+    const k = Math.pow(0.88, dt / (1 / 60));
     state.gx = k * state.gx + (1 - k) * ax;
     state.gy = k * state.gy + (1 - k) * ay;
     ax -= state.gx;
     ay -= state.gy;
+  } else {
+    // Slowly track tiny resting DC sensor bias (common on Android/Samsung accelerometers)
+    if (!state.biasSeeded) {
+      state.bx = Math.abs(ax) < 1.2 ? ax : 0;
+      state.by = Math.abs(ay) < 1.2 ? ay : 0;
+      state.biasSeeded = true;
+    } else if (Math.abs(ax - state.bx) < 0.9 && Math.abs(ay - state.by) < 0.9) {
+      const bRate = Math.pow(0.92, dt / (1 / 60));
+      state.bx = bRate * state.bx + (1 - bRate) * ax;
+      state.by = bRate * state.by + (1 - bRate) * ay;
+    }
+    ax -= state.bx;
+    ay -= state.by;
   }
 
-  const deadZone = 0.35;
+  // Higher dead-zone suppresses resting hand tremor so the cursor stays frozen where motion ended
+  const deadZone = includesGravity ? 0.8 : 0.65;
   if (Math.abs(ax) < deadZone) ax = 0;
   if (Math.abs(ay) < deadZone) ay = 0;
 
-  const damping = Math.pow(0.86, dt / (1 / 60));
-  state.vx = state.vx * damping + -ax * 0.16 * safeSens * dt;
-  state.vy = state.vy * damping + ay * 0.16 * safeSens * dt;
+  // Map right wave (-ax) -> +vx, upward wave (+ay) -> +vy (screen down inverted nicely for air gestures)
+  const fx = -ax;
+  const fy = ay;
 
-  // Clamp peak velocity to keep strokes controllable during vigorous shakes
-  const maxSpeed = 0.06;
+  const frames = dt / (1 / 60);
+  const idleDamping = Math.pow(0.55, frames);
+  const moveDamping = Math.pow(0.82, frames);
+
+  // Axis X update with braking guard so stopping a flick doesn't pull the cursor backward
+  if (fx === 0) {
+    state.vx *= idleDamping;
+  } else if (state.vx !== 0 && Math.sign(fx) !== Math.sign(state.vx) && Math.abs(state.vx) > 0.002) {
+    // Opposite acceleration while moving is natural hand braking: decay to zero instead of reversing
+    state.vx *= Math.pow(0.5, frames);
+  } else {
+    state.vx = state.vx * moveDamping + fx * 0.16 * safeSens * dt;
+  }
+
+  // Axis Y update with braking guard
+  if (fy === 0) {
+    state.vy *= idleDamping;
+  } else if (state.vy !== 0 && Math.sign(fy) !== Math.sign(state.vy) && Math.abs(state.vy) > 0.002) {
+    state.vy *= Math.pow(0.5, frames);
+  } else {
+    state.vy = state.vy * moveDamping + fy * 0.16 * safeSens * dt;
+  }
+
+  // Clamp peak velocity to keep strokes smooth during vigorous shakes
+  const maxSpeed = 0.055;
   state.vx = Math.max(-maxSpeed, Math.min(maxSpeed, state.vx));
   state.vy = Math.max(-maxSpeed, Math.min(maxSpeed, state.vy));
+
+  // Snap tiny residual velocity to exact zero so the cursor never creeps when still
+  const stopEpsilon = 0.0012;
+  if (Math.abs(state.vx) < stopEpsilon && fx === 0) state.vx = 0;
+  if (Math.abs(state.vy) < stopEpsilon && fy === 0) state.vy = 0;
+
+  if (state.vx === 0 && state.vy === 0) {
+    return { ...prevCursor };
+  }
 
   const next: NormalizedPoint = {
     x: clamp01(prevCursor.x + state.vx),
     y: clamp01(prevCursor.y + state.vy),
   };
 
-  if (next.x === 0 || next.x === 1) state.vx *= 0.2;
-  if (next.y === 0 || next.y === 1) state.vy *= 0.2;
+  // Stop cleanly on canvas border without bouncing backward
+  if (next.x === 0 || next.x === 1) state.vx = 0;
+  if (next.y === 0 || next.y === 1) state.vy = 0;
 
   return next;
 }

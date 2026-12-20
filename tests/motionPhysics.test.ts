@@ -105,4 +105,43 @@ describe('motionPhysics', () => {
 
     assert.ok(Math.abs(s60.vx - s120.vx) < 1e-6);
   });
+
+  it('freezes cursor in place when motion stops and resists braking rebound toward (0,0)', () => {
+    const state = createMotionState();
+    let cursor = { x: 0.5, y: 0.5 };
+
+    // Wave right
+    for (let i = 0; i < 8; i++) {
+      cursor = stepAccelerometerMotion(cursor, state, -6, 0, false, 1.35, 1 / 60);
+    }
+    const rightX = cursor.x;
+    assert.ok(rightX > 0.55);
+
+    // Braking pulse (opposite acceleration as hand comes to rest) must NOT drag cursor back past start
+    for (let i = 0; i < 6; i++) {
+      cursor = stepAccelerometerMotion(cursor, state, 6, 0, false, 1.35, 1 / 60);
+    }
+    assert.ok(cursor.x >= rightX - 0.01, `Cursor should hold near ${rightX}, got ${cursor.x}`);
+
+    // Idle samples: velocity snaps to 0 and cursor stays completely frozen
+    for (let i = 0; i < 30; i++) {
+      cursor = stepAccelerometerMotion(cursor, state, 0, 0, false, 1.35, 1 / 60);
+    }
+    const settled = { ...cursor };
+    for (let i = 0; i < 30; i++) {
+      cursor = stepAccelerometerMotion(cursor, state, 0, 0, false, 1.35, 1 / 60);
+    }
+    assert.deepEqual(cursor, settled);
+    assert.equal(state.vx, 0);
+    assert.equal(state.vy, 0);
+  });
+
+  it('cancels small constant resting DC bias so cursor never creeps to (0,0)', () => {
+    const state = createMotionState();
+    let cursor = { x: 0.65, y: 0.45 };
+    for (let i = 0; i < 120; i++) {
+      cursor = stepAccelerometerMotion(cursor, state, 0.55, -0.5, false, 1.5, 1 / 60);
+    }
+    assert.deepEqual(cursor, { x: 0.65, y: 0.45 });
+  });
 });

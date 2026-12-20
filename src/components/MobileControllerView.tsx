@@ -14,7 +14,7 @@ import {
 import type { NormalizedPoint, SensorMode } from '../../shared/types';
 import { BRUSH_SIZES, clamp01, PIGMENT_PALETTE } from '../../shared/types';
 import { useRoomSocket } from '../hooks/useRoomSocket';
-import { buildNormalizedSvgPath } from '../lib/formatters';
+import { buildNormalizedSvgPath, fitAspectBox } from '../lib/formatters';
 import {
   computeTiltTarget,
   createMotionState,
@@ -122,6 +122,11 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
   const orientationSeenRef = useRef<boolean>(false);
   const motionSeenRef = useRef<boolean>(false);
   const miniTrailRef = useRef<NormalizedPoint[]>([]);
+  const padWrapperRef = useRef<HTMLDivElement | null>(null);
+  const [padWrapperSize, setPadWrapperSize] = useState<{ width: number; height: number }>({
+    width: 320,
+    height: 220,
+  });
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
 
   colorRef.current = color;
@@ -137,6 +142,7 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
 
   const {
     status,
+    hostAspectRatio,
     join,
     leave,
     updateUser,
@@ -560,6 +566,24 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
     };
   }, [endStroke]);
 
+  // Measure the available touchpad wrapper so the pad matches desktop aspect ratio 1:1
+  useEffect(() => {
+    if (!joined) return;
+    const el = padWrapperRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setPadWrapperSize({ width: rect.width, height: rect.height });
+      }
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [joined, sensorMode]);
+
   // Detect silent/blocked sensors per active tab on Android/Samsung
   useEffect(() => {
     if (!joined || sensorMode === 'touch') return;
@@ -895,59 +919,74 @@ export function MobileControllerView({ roomId, onBackToHost }: MobileControllerV
           })}
         </div>
 
-        {/* Live canvas position radar / enlarged direct touchpad */}
+        {/* Live canvas position radar / 1:1 aspect-matched touchpad */}
         <div
-          className={`flex-1 relative flex flex-col ${
+          className={`flex-1 relative flex flex-col min-h-0 ${
             sensorMode === 'touch' ? 'min-h-[240px]' : 'min-h-[150px]'
           }`}
         >
           <div
-            onPointerDown={handleTouchpadDown}
-            onPointerMove={handleTouchpadMove}
-            onPointerUp={handleTouchpadUp}
-            onPointerCancel={handleTouchpadUp}
-            className="flex-1 w-full rounded-2xl canvas-paper-dots border border-stone-200/90 shadow-xs relative overflow-hidden no-select-touch cursor-crosshair"
-            aria-label="Podgląd pozycji na głównym ekranie i pole dotykowe"
+            ref={padWrapperRef}
+            className="flex-1 min-h-0 w-full flex items-center justify-center"
           >
-            {miniTrailPath && (
-              <svg
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-                className="absolute inset-0 w-full h-full pointer-events-none"
-              >
-                <path
-                  d={miniTrailPath}
-                  fill="none"
-                  stroke={color}
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  opacity="0.7"
-                />
-              </svg>
-            )}
+            {(() => {
+              const padBox = fitAspectBox(
+                padWrapperSize.width,
+                padWrapperSize.height,
+                hostAspectRatio,
+              );
+              return (
+                <div
+                  onPointerDown={handleTouchpadDown}
+                  onPointerMove={handleTouchpadMove}
+                  onPointerUp={handleTouchpadUp}
+                  onPointerCancel={handleTouchpadUp}
+                  style={{ width: padBox.width, height: padBox.height }}
+                  className="rounded-2xl canvas-paper-dots border border-stone-200/90 shadow-xs relative overflow-hidden no-select-touch cursor-crosshair shrink-0"
+                  aria-label="Podgląd pozycji na głównym ekranie i pole dotykowe o dokładnych proporcjach płótna"
+                >
+                  {miniTrailPath && (
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="absolute inset-0 w-full h-full pointer-events-none"
+                    >
+                      <path
+                        d={miniTrailPath}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        opacity="0.7"
+                      />
+                    </svg>
+                  )}
 
-            <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-stone-200/60" />
-            <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-stone-200/60" />
+                  <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-stone-200/60" />
+                  <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-stone-200/60" />
 
-            <div
-              className="pointer-events-none absolute w-6 h-6 -ml-3 -mt-3 rounded-full border-2 shadow-sm transition-transform duration-75"
-              style={{
-                left: `${cursorUi.x * 100}%`,
-                top: `${cursorUi.y * 100}%`,
-                backgroundColor: isDrawing ? color : '#FFFFFF',
-                borderColor: isDrawing ? '#FFFFFF' : color,
-                transform: isDrawing ? 'scale(1.25)' : 'scale(1)',
-              }}
-            />
+                  <div
+                    className="pointer-events-none absolute w-6 h-6 -ml-3 -mt-3 rounded-full border-2 shadow-sm transition-transform duration-75"
+                    style={{
+                      left: `${cursorUi.x * 100}%`,
+                      top: `${cursorUi.y * 100}%`,
+                      backgroundColor: isDrawing ? color : '#FFFFFF',
+                      borderColor: isDrawing ? '#FFFFFF' : color,
+                      transform: isDrawing ? 'scale(1.25)' : 'scale(1)',
+                    }}
+                  />
 
-            <span className="pointer-events-none absolute top-2.5 left-3 text-[11px] font-medium text-stone-400">
-              {sensorMode === 'tilt'
-                ? 'Przechylaj telefon jak wskaźnik'
-                : sensorMode === 'motion'
-                  ? 'Machaj telefonem w powietrzu'
-                  : 'Dotknij i przesuwaj palcem, aby rysować'}
-            </span>
+                  <span className="pointer-events-none absolute top-2.5 left-3 text-[11px] font-medium text-stone-400">
+                    {sensorMode === 'tilt'
+                      ? 'Przechylaj telefon jak wskaźnik'
+                      : sensorMode === 'motion'
+                        ? 'Machaj telefonem w powietrzu'
+                        : 'Dotknij i przesuwaj palcem (proporcje 1:1)'}
+                  </span>
+                </div>
+              );
+            })()}
           </div>
 
           {showSensorWarning && (

@@ -40,11 +40,13 @@ export function useRoomSocket(options: UseRoomSocketOptions) {
 
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [selfId, setSelfId] = useState<string>('');
+  const [hostAspectRatio, setHostAspectRatio] = useState<number>(1.5);
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [strokesCount, setStrokesCount] = useState<number>(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const clientIdRef = useRef<string>(getOrCreateClientId(role));
+  const lastHostAspectRef = useRef<number | null>(null);
   const strokesRef = useRef<Stroke[]>([]);
   const strokeMapRef = useRef<Map<string, Stroke>>(new Map());
   const participantsMapRef = useRef<Map<string, Participant>>(new Map());
@@ -107,6 +109,11 @@ export function useRoomSocket(options: UseRoomSocketOptions) {
           });
         }
 
+        // Re-announce host canvas aspect ratio on connect/reconnect
+        if (role === 'host' && lastHostAspectRef.current !== null) {
+          sendRaw({ type: 'canvas:resize', aspectRatio: lastHostAspectRef.current });
+        }
+
         pingTimer = window.setInterval(() => {
           sendRaw({ type: 'ping' });
         }, 20_000);
@@ -123,6 +130,9 @@ export function useRoomSocket(options: UseRoomSocketOptions) {
         switch (msg.type) {
           case 'state:init': {
             setSelfId(msg.selfId);
+            if (Number.isFinite(msg.aspectRatio) && msg.aspectRatio > 0) {
+              setHostAspectRatio(msg.aspectRatio);
+            }
             participantsMapRef.current.clear();
             for (const p of msg.participants) {
               participantsMapRef.current.set(p.id, p);
@@ -246,6 +256,13 @@ export function useRoomSocket(options: UseRoomSocketOptions) {
             strokeMapRef.current.clear();
             setStrokesCount(0);
             callbacksRef.current.onCanvasCleared?.();
+            break;
+          }
+
+          case 'canvas:resized': {
+            if (Number.isFinite(msg.aspectRatio) && msg.aspectRatio > 0) {
+              setHostAspectRatio(msg.aspectRatio);
+            }
             break;
           }
 
@@ -374,9 +391,24 @@ export function useRoomSocket(options: UseRoomSocketOptions) {
     sendRaw({ type: 'canvas:clear' });
   }, [sendRaw]);
 
+  const sendCanvasAspectRatio = useCallback(
+    (aspectRatio: number) => {
+      if (!Number.isFinite(aspectRatio) || aspectRatio <= 0) return;
+      const rounded = Math.round(aspectRatio * 1000) / 1000;
+      if (lastHostAspectRef.current !== null && Math.abs(lastHostAspectRef.current - rounded) < 0.005) {
+        return;
+      }
+      lastHostAspectRef.current = rounded;
+      setHostAspectRatio(rounded);
+      sendRaw({ type: 'canvas:resize', aspectRatio: rounded });
+    },
+    [sendRaw],
+  );
+
   return {
     status,
     selfId: selfId || clientIdRef.current,
+    hostAspectRatio,
     participants,
     participantsMapRef,
     strokesRef,
@@ -390,5 +422,6 @@ export function useRoomSocket(options: UseRoomSocketOptions) {
     endStroke,
     undoStroke,
     clearCanvas,
+    sendCanvasAspectRatio,
   };
 }

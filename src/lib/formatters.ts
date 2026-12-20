@@ -44,3 +44,29 @@ export function buildNormalizedSvgPath(points: Array<{ x: number; y: number }>):
   }
   return d;
 }
+
+/**
+ * Computes the largest rectangle inside (containerW, containerH) matching targetAspectRatio
+ * so circles drawn on the mobile touchpad map 1:1 as circles on the desktop canvas.
+ */
+export function fitAspectBox(
+  containerW: number,
+  containerH: number,
+  targetAspectRatio: number,
+): { width: number; height: number } {
+  const safeW = Math.max(1, containerW);
+  const safeH = Math.max(1, containerH);
+  const safeRatio =
+    Number.isFinite(targetAspectRatio) && targetAspectRatio > 0
+      ? Math.max(0.4, Math.min(3.5, targetAspectRatio))
+      : 1.5;
+
+  if (safeW / safeH > safeRatio) {
+    const height = Math.floor(safeH);
+    const width = Math.max(1, Math.floor(height * safeRatio));
+    return { width, height };
+  }
+  const width = Math.floor(safeW);
+  const height = Math.max(1, Math.floor(width / safeRatio));
+  return { width, height };
+}

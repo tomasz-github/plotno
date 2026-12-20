@@ -154,6 +154,7 @@ async function startServer(): Promise<void> {
       type: 'state:init',
       roomId,
       selfId: clientId,
+      aspectRatio: roomStore.getAspectRatio(roomId),
       participants: roomStore.getParticipants(roomId),
       strokes: roomStore.getStrokes(roomId),
     });
@@ -272,6 +273,13 @@ async function startServer(): Promise<void> {
           if (roomStore.clearRoom(roomId)) {
             broadcast(roomId, { type: 'canvas:cleared' });
           }
+          break;
+        }
+
+        case 'canvas:resize': {
+          if (role !== 'host') break;
+          const aspectRatio = roomStore.setAspectRatio(roomId, parsed.aspectRatio);
+          broadcast(roomId, { type: 'canvas:resized', aspectRatio }, clientId);
           break;
         }
       }
